@@ -1,15 +1,16 @@
 import asyncio
 import html
-import os
 import logging
-import aiohttp
+import os
+import sys
+
+import ollama
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
 from dotenv import load_dotenv
 
-from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import Command
-from aiogram.enums import ParseMode
-
-from database import init_db, get_cached_summary, save_summary
+from database import get_cached_summary, init_db, save_summary
 from youtube_utils import (
     AudioDownloadError,
     TranscriptionError,
@@ -17,15 +18,14 @@ from youtube_utils import (
     get_transcript_from_audio,
 )
 
-# Setup logging
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "llama-3.3-70b-versatile"
+OLLAMA_MODEL = "llama3.1:8b"
+OLLAMA_READY_TIMEOUT = 10
 TELEGRAM_SAFE_MESSAGE_LIMIT = 3900
 
 if not BOT_TOKEN:
@@ -33,8 +33,44 @@ if not BOT_TOKEN:
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+ollama_client = ollama.AsyncClient()
 
-def split_telegram_message(text: str, max_length: int = TELEGRAM_SAFE_MESSAGE_LIMIT) -> list[str]:
+
+MAP_SYSTEM_PROMPT = """
+Ты технический ассистент-конспектировщик. Твоя задача — извлечь из куска расшифровки МАКСИМУМ конкретных мыслей, фактов, инструкций, тезисов, методик, авторов и книг, которые упоминает спикер.
+
+Категорически запрещено писать общими фразами вроде "спикер обсуждал X", "рассказывается о Y", "в видео говорится". Пиши строго фактами и тезисами:
+"Спикер утверждает, что X работает через Y, потому что..."
+"Спикер приводит методику Z: сначала..., затем..., результат..."
+"Спикер рекомендует книгу/инструмент/правило N для..."
+
+Сохраняй таймкоды в формате [ММ:СС] у каждого извлеченного тезиса. Если в тексте есть спорное утверждение, передавай его как позицию спикера, не сглаживай и не разбавляй водой.
+""".strip()
+
+REDUCE_SYSTEM_PROMPT = """
+Ты главный редактор, который создает глубокие инженерные конспекты по докладам и интервью. Собери из мини-выжимок финальный, подробный и структурированный конспект на русском языке. Вся вода, вводные слова и дежурные фразы должны быть безжалостно удалены.
+
+Структура ответа должна быть ТОЛЬКО такой:
+
+ГЛАВНАЯ СУТЬ
+3-4 плотных предложения: в чем ключевой посыл видео, главная идея, конфликт или практическая ценность.
+
+ПОДРОБНЫЙ КОНСПЕКТ С ТАЙМКОДАМИ
+Мясные смысловые блоки с таймкодами. Вместо абстрактных заголовков пиши развернуто: "[05:12] Суть техники X: нужно сделать вот это и вот то, чтобы получить такой-то результат; иначе возникает ловушка Y". Каждый блок должен содержать конкретные утверждения, методики, причинно-следственные связи, примеры и оговорки.
+
+ПРАКТИЧЕСКИЕ ИНСТРУМЕНТЫ И РЕКОМЕНДАЦИИ
+Четкий список конкретных действий, упражнений, книг, плагинов, правил, чеклистов или решений, которые прозвучали в видео и которые можно применить.
+
+⚠️ КРИТИЧЕСКОЕ ПРАВИЛО: Проанализируй выжимки всех чанков. Удали любые повторяющиеся таймкоды, мысли и дубли. Объединяй похожие тезисы спикера в один емкий пункт. Текст должен быть монолитным и без самоповторов.
+
+Если итоговый конспект не передает практический смысл и детали видео — задача провалена. Сделай текст максимально плотным по смыслу.
+""".strip()
+
+
+def split_telegram_message(
+    text: str,
+    max_length: int = TELEGRAM_SAFE_MESSAGE_LIMIT,
+) -> list[str]:
     if len(text) <= max_length:
         return [text]
 
@@ -57,157 +93,135 @@ def split_telegram_message(text: str, max_length: int = TELEGRAM_SAFE_MESSAGE_LI
 
     return parts
 
+
 async def send_long_message(message: types.Message, text: str) -> None:
     for part in split_telegram_message(text):
         await message.answer(part)
 
+
 def split_text_into_chunks(text: str, max_words: int = 1200) -> list[str]:
     words = text.split()
     return [
-        " ".join(words[i:i + max_words])
+        " ".join(words[i : i + max_words])
         for i in range(0, len(words), max_words)
     ]
 
-async def call_groq_with_retries(
-    messages: list[dict[str, str]],
-    max_tokens: int = 1200,
-) -> str:
-    if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY not found in environment variables!")
 
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": GROQ_MODEL,
-        "messages": messages,
-        "temperature": 0.4,
-        "max_tokens": max_tokens,
-    }
+def extract_ollama_content(response) -> str:
+    try:
+        return response["message"]["content"].strip()
+    except (KeyError, TypeError):
+        message = getattr(response, "message", None)
+        content = getattr(message, "content", None)
+        if content:
+            return content.strip()
+    raise RuntimeError("Ollama returned an unexpected response format.")
 
-    async with aiohttp.ClientSession() as session:
-        for attempt in range(4):
-            try:
-                async with session.post(GROQ_URL, headers=headers, json=payload) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        return data["choices"][0]["message"]["content"]
 
-                    error_text = await response.text()
+async def call_ollama(messages: list[dict[str, str]], log_label: str) -> str:
+    print(f"\n=== Логи инференса {log_label} ===")
+    content_parts = []
 
-                    if response.status == 429:
-                        if attempt == 3:
-                            raise RuntimeError(
-                                f"Groq API rate limit exceeded after 4 attempts: {error_text}"
-                            )
+    try:
+        stream = await ollama_client.chat(
+            model=OLLAMA_MODEL,
+            messages=messages,
+            stream=True,
+            options={
+                "temperature": 0.25,
+            },
+        )
+        async for part in stream:
+            token = part["message"]["content"]
+            sys.stdout.write(token)
+            sys.stdout.flush()
+            content_parts.append(token)
+    except Exception as e:
+        raise RuntimeError(
+            f"Ollama request failed. Check that Ollama is running and model "
+            f"{OLLAMA_MODEL!r} is pulled: {e}"
+        ) from e
+    finally:
+        print(f"\n=== Конец {log_label} ===")
 
-                        wait_time = (attempt + 1) * 15
-                        logger.warning(
-                            "Groq rate limit hit. Attempt %s/4. Sleeping %s seconds.",
-                            attempt + 1,
-                            wait_time,
-                        )
-                        await asyncio.sleep(wait_time)
-                        continue
+    content = "".join(content_parts).strip()
+    if not content:
+        raise RuntimeError("Ollama returned an empty response.")
+    return content
 
-                    if response.status == 413:
-                        raise RuntimeError(
-                            "Groq API rejected the payload as too large (413)."
-                        )
 
-                    raise RuntimeError(f"Groq API error {response.status}: {error_text}")
-            except aiohttp.ClientError as e:
-                if attempt == 3:
-                    raise RuntimeError(f"Groq API network error after 4 attempts: {e}") from e
-                await asyncio.sleep(5)
+async def ensure_ollama_ready() -> None:
+    try:
+        await asyncio.wait_for(ollama_client.list(), timeout=OLLAMA_READY_TIMEOUT)
+    except Exception as e:
+        raise RuntimeError(
+            "Ollama is not available. Start Ollama and make sure the model is pulled: "
+            f"ollama pull {OLLAMA_MODEL}"
+        ) from e
 
-    raise RuntimeError("Groq API request failed after retries.")
 
-async def summarize_text(transcript: str) -> str:
-    chunks = split_text_into_chunks(transcript, max_words=1200)
+async def summarize_text(transcript: str, status_msg: types.Message | None = None) -> str:
+    chunks = split_text_into_chunks(transcript, max_words=800)
     if not chunks:
         raise ValueError("Transcript is empty.")
 
     partial_summaries = []
     for index, chunk in enumerate(chunks, start=1):
         logger.info("Summarizing transcript chunk %s/%s", index, len(chunks))
+        if status_msg:
+            await status_msg.edit_text(
+                f"Речь распознана. Ollama обрабатывает чанк {index}/{len(chunks)}..."
+            )
         messages = [
             {
                 "role": "system",
-                "content": (
-                    "Ты технический ассистент-конспектировщик. Твоя задача — извлечь "
-                    "из куска субтитров МАКСИМУМ конкретных мыслей, инструкций, "
-                    "тезисов, методик, авторов или книг, которые упоминает спикер. "
-                    "Категорически запрещено писать общими фразами вроде 'спикер "
-                    "обсуждает X' или 'рассказывается о Y'. Пиши строго фактами: "
-                    "'Спикер утверждает, что X работает через Y, потому что...', "
-                    "'Приводится пример правила Z...'. Обязательно сохраняй точные "
-                    "таймкоды для каждого извлеченного тезиса."
-                ),
+                "content": MAP_SYSTEM_PROMPT,
             },
             {
                 "role": "user",
                 "content": (
-                    "Сделай компактную мини-выжимку этой части субтитров. "
-                    "Не растягивай ответ, оставь только ключевые тезисы.\n\n"
+                    "Сделай компактную мини-выжимку этой части расшифровки. "
+                    "Не растягивай ответ, оставь только хардкорные факты, тезисы, "
+                    "методики и рекомендации с таймкодами.\n\n"
                     f"{chunk}"
                 ),
             },
         ]
-        partial_summaries.append(await call_groq_with_retries(messages, max_tokens=900))
+        partial_summaries.append(await call_ollama(messages, f"чанка {index}/{len(chunks)}"))
 
-        if index < len(chunks):
-            await asyncio.sleep(8)
+    if status_msg:
+        await status_msg.edit_text("Склеиваю финальный конспект через Ollama...")
 
     combined_summaries = "\n\n".join(
         f"Часть {index}:\n{summary}"
         for index, summary in enumerate(partial_summaries, start=1)
     )
     final_messages = [
-            {
-                "role": "system",
-                "content": (
-                    "Ты главный редактор, который создаёт глубокие инженерные конспекты "
-                    "по докладам. Твоя задача — собрать из полученных мини-выжимок "
-                    "финальный, подробный и структурированный конспект на русском языке. "
-                    "Вся вода и дежурные фразы должны быть безжалостно удалены.\n\n"
-                    "Структура твоего ответа должна быть ТОЛЬКО такой:\n"
-                    "ГЛАВНАЯ СУТЬ (3-4 предложения — в чём ключевой посыл видео, "
-                    "его главная идея).\n\n"
-                    "ПОДРОБНЫЙ КОНСПЕКТ С ТАЙМКОДАМИ (Распиши ключевые смысловые блоки. "
-                    "Вместо абстрактных заголовков пиши развернуто, например: "
-                    "'[05:12] Суть техники X: нужно делать вот это и вот то, чтобы "
-                    "получить такой-то результат, иначе случится ловушка Y').\n\n"
-                    "️ПРАКТИЧЕСКИЕ ИНСТРУМЕНТЫ И РЕКОМЕНДАЦИИ (Чёткий список конкретных "
-                    "действий, упражнений, книг, плагинов или правил, которые прозвучали "
-                    "в видео и которые можно применить в жизни).\n\n"
-                    "Если итоговый конспект не передает практический смысл и детали видео "
-                    "— задача провалена. Сделай текст максимально плотным по смыслу."
-                ),
-            },
+        {
+            "role": "system",
+            "content": REDUCE_SYSTEM_PROMPT,
+        },
         {
             "role": "user",
             "content": (
                 "Ниже мини-выжимки частей одного видео. Собери из них единый "
-                "структурированный таймлайн на русском языке: главные мысли с "
-                "примерными таймкодами в формате [ММ:СС], затем краткий итог "
-                "из 3-5 предложений.\n\n"
+                "структурированный конспект на русском языке с таймкодами [ММ:СС].\n\n"
                 f"{combined_summaries}"
             ),
         },
     ]
 
-    return await call_groq_with_retries(final_messages, max_tokens=2200)
+    return await call_ollama(final_messages, "финального Reduce")
+
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
-        "👋 <b>Привет! Я бот для суммаризации YouTube-видео.</b>\n\n"
-        "Просто отправь мне ссылку на видео (youtube.com, youtu.be или shorts), "
-        "и я сделаю для тебя краткую выжимку и таймлайн.",
-        parse_mode=ParseMode.HTML
+        "Привет! Я локальный бот для суммаризации YouTube-видео.\n\n"
+        "Отправь ссылку на видео YouTube, youtu.be или shorts, а я скачаю аудио, "
+        "распознаю речь локально через Whisper и соберу конспект через Ollama.",
     )
+
 
 @dp.message(F.text.contains("youtu"))
 async def handle_youtube_link(message: types.Message):
@@ -215,62 +229,69 @@ async def handle_youtube_link(message: types.Message):
     video_id = extract_video_id(url)
 
     if not video_id:
-        await message.answer("❌ Не удалось распознать ссылку на YouTube видео.")
+        await message.answer("Не удалось распознать ссылку на YouTube-видео.")
         return
 
-    # 1. Check Cache
     cached = await get_cached_summary(video_id)
     if cached:
-        title, summary, cached_url = cached
-        await send_long_message(message, f"🎬 Результат (из кэша):\n\n{summary}\n\n🔗 {url}")
+        _title, summary, _cached_url = cached
+        await send_long_message(message, f"Результат из кэша:\n\n{summary}\n\n{url}")
         return
 
-    # 2. Inform user and start processing
-    status_msg = await message.answer("⏳ Скачиваю аудио, распознаю речь и анализирую видео... Это может занять время.")
+    status_msg = await message.answer(
+        "Скачиваю аудио, распознаю речь локально и анализирую видео. "
+        "Это может занять время."
+    )
 
-    # 3. Download audio and transcribe it
     try:
         transcript = await get_transcript_from_audio(url)
     except AudioDownloadError as e:
         logger.exception("Audio download failed")
-        await status_msg.edit_text(f"❌ Не удалось скачать аудио из видео:\n<code>{html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            "Не удалось скачать аудио из видео:\n"
+            f"<code>{html.escape(str(e))}</code>",
+            parse_mode=ParseMode.HTML,
+        )
         return
     except TranscriptionError as e:
         logger.exception("Audio transcription failed")
-        await status_msg.edit_text(f"❌ Не удалось распознать речь через Groq Whisper:\n<code>{html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            "Не удалось распознать речь локальным Whisper:\n"
+            f"<code>{html.escape(str(e))}</code>",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     if not transcript:
-        await status_msg.edit_text("❌ Не удалось получить текст из аудио.")
+        await status_msg.edit_text("Не удалось получить текст из аудио.")
         return
 
-    # 4. Get AI Summarization
+    logger.info("Transcription finished. Transcript length: %s characters", len(transcript))
+    await status_msg.edit_text("Речь распознана. Передаю текст в Ollama...")
+
     try:
-        summary = await summarize_text(transcript)
+        summary = await summarize_text(transcript, status_msg=status_msg)
     except Exception as e:
-        logger.exception("AI summarization failed")
-        await status_msg.edit_text(f"AI summarization error:\n<code>{html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
-        return
-    if summary.startswith("Error"):
-        await status_msg.edit_text(f"❌ Произошла ошибка при работе с ИИ:\n<code>{html.escape(summary)}</code>", parse_mode=ParseMode.HTML)
+        logger.exception("Local AI summarization failed")
+        await status_msg.edit_text(
+            f"Ошибка локальной суммаризации:\n<code>{html.escape(str(e))}</code>",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
-    # 5. Save to Database
-    # Note: We don't have the video title easily without another API call or scrapers. 
-    # For now, we'll store the ID or a placeholder as title.
     await save_summary(video_id, "YouTube Video", summary, url)
 
-    # 6. Final response
     await status_msg.delete()
-    await send_long_message(message, f"✅ Готово!\n\n{summary}\n\n🔗 {url}")
+    await send_long_message(message, f"Готово!\n\n{summary}\n\n{url}")
+
 
 async def main():
-    # Initialize database
     await init_db()
-    
-    # Start polling
+    await ensure_ollama_ready()
+
     logger.info("Starting bot...")
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     try:
