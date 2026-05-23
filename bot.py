@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OLLAMA_MODEL = "llama3.1:8b"
+OLLAMA_FALLBACK_MODEL = "llama3.2:3b"
+OLLAMA_NUM_CTX = 2048
 OLLAMA_READY_TIMEOUT = 10
 TELEGRAM_SAFE_MESSAGE_LIMIT = 3900
 
@@ -118,17 +120,22 @@ def extract_ollama_content(response) -> str:
     raise RuntimeError("Ollama returned an unexpected response format.")
 
 
-async def call_ollama(messages: list[dict[str, str]], log_label: str) -> str:
-    print(f"\n=== Логи инференса {log_label} ===")
+async def stream_ollama_response(
+    messages: list[dict[str, str]],
+    log_label: str,
+    model: str,
+) -> str:
+    print(f"\n=== Логи инференса {log_label} ({model}) ===")
     content_parts = []
 
     try:
         stream = await ollama_client.chat(
-            model=OLLAMA_MODEL,
+            model=model,
             messages=messages,
             stream=True,
             options={
                 "temperature": 0.25,
+                "num_ctx": OLLAMA_NUM_CTX,
             },
         )
         async for part in stream:
@@ -136,18 +143,32 @@ async def call_ollama(messages: list[dict[str, str]], log_label: str) -> str:
             sys.stdout.write(token)
             sys.stdout.flush()
             content_parts.append(token)
-    except Exception as e:
-        raise RuntimeError(
-            f"Ollama request failed. Check that Ollama is running and model "
-            f"{OLLAMA_MODEL!r} is pulled: {e}"
-        ) from e
     finally:
-        print(f"\n=== Конец {log_label} ===")
+        print(f"\n=== Конец {log_label} ({model}) ===")
 
     content = "".join(content_parts).strip()
     if not content:
         raise RuntimeError("Ollama returned an empty response.")
     return content
+
+
+async def call_ollama(messages: list[dict[str, str]], log_label: str) -> str:
+    try:
+        return await stream_ollama_response(messages, log_label, OLLAMA_MODEL)
+    except Exception as primary_error:
+        print(f"\n=== {OLLAMA_MODEL} failed: {primary_error} ===")
+        print(f"=== Falling back to {OLLAMA_FALLBACK_MODEL} ===")
+        try:
+            return await stream_ollama_response(
+                messages,
+                f"{log_label} fallback",
+                OLLAMA_FALLBACK_MODEL,
+            )
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f"Ollama request failed on both models. Primary {OLLAMA_MODEL!r}: "
+                f"{primary_error}. Fallback {OLLAMA_FALLBACK_MODEL!r}: {fallback_error}"
+            ) from fallback_error
 
 
 async def ensure_ollama_ready() -> None:
